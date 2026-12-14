@@ -16,7 +16,7 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import __version__
 from .config import Settings
@@ -25,6 +25,7 @@ from .errors import (
     INTERNAL_ERROR, JOB_NOT_FOUND, JOB_NOT_READY, RATE_LIMITED, VALIDATION_ERROR,
 )
 from .generators.base import GenerationRequest
+from .image_input import MAX_IMAGE_BYTES, InvalidImageError, decode_image_base64
 from .generators.chain import FallbackChain
 from .logging_setup import get_logger
 from .rate_limit import RateLimiter
@@ -36,8 +37,15 @@ ALLOWED_SIZES = {(512, 512), (640, 360), (360, 640), (768, 432)}
 
 
 class GenerateBody(BaseModel):
-    prompt: str = Field(..., min_length=3, max_length=500,
-                        description="Scene description, English or Arabic")
+    # prompt is optional when image_base64 is provided (image-to-video);
+    # prompt-only requests keep working exactly as before (backward compatible).
+    prompt: str | None = Field(None, max_length=500,
+                               description="Scene description, English or Arabic. "
+                                           "Optional when image_base64 is given.")
+    image_base64: str | None = Field(
+        None, max_length=(MAX_IMAGE_BYTES * 4 // 3) + 4096,
+        description="Optional PNG/JPEG image, base64 (or data: URI), max 5 MiB "
+                    "decoded. When given, the image is animated into the video.")
     duration_seconds: float = Field(4.0, ge=3.0, le=5.0)
     width: int = 640
     height: int = 360
@@ -47,10 +55,19 @@ class GenerateBody(BaseModel):
 
     @field_validator("prompt")
     @classmethod
-    def prompt_not_blank(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("prompt must not be blank")
-        return v.strip()
+    def prompt_clean(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        v = v.strip()
+        if len(v) < 3:
+            raise ValueError("prompt must be at least 3 characters")
+        return v
+
+    @model_validator(mode="after")
+    def prompt_or_image_required(self):
+        if not self.prompt and not self.image_base64:
+            raise ValueError("either prompt or image_base64 is required")
+        return self
 
 
 def _error_response(status: int, code: str, message: str, request_id: str,
@@ -120,8 +137,9 @@ def create_app(settings: Settings | None = None,
         store.update(job_id, status="running")
         out_path = settings.videos_dir / f"{job_id}.mp4"
         req = GenerationRequest(
-            prompt=payload["prompt"], duration_seconds=payload["duration_seconds"],
+            prompt=payload.get("prompt") or "", duration_seconds=payload["duration_seconds"],
             width=payload["width"], height=payload["height"], seed=payload["seed"],
+            image_bytes=payload.get("_image_bytes"),
         )
         started = time.monotonic()
         try:
@@ -180,6 +198,10 @@ def create_app(settings: Settings | None = None,
             "rate_limit_per_minute": settings.rate_limit_per_minute,
             "max_concurrent_jobs": settings.max_concurrent_jobs,
             "prompt_max_chars": 500,
+            "image_input": {"formats": ["png", "jpeg"],
+                            "max_decoded_bytes": MAX_IMAGE_BYTES,
+                            "field": "image_base64",
+                            "prompt_optional_with_image": True},
             "duration_seconds": {"min": 3, "max": 5},
             "allowed_sizes": [list(s) for s in sorted(ALLOWED_SIZES)],
             "generation_timeout_seconds": settings.generation_timeout_seconds,
@@ -198,7 +220,17 @@ def create_app(settings: Settings | None = None,
             raise ApiError(422, VALIDATION_ERROR,
                            f"size {body.width}x{body.height} not allowed",
                            {"allowed_sizes": [list(s) for s in sorted(ALLOWED_SIZES)]})
-        payload = body.model_dump(exclude={"idempotency_key"})
+        image_bytes, image_meta = None, None
+        if body.image_base64:
+            try:
+                image_bytes, image_meta = decode_image_base64(body.image_base64)
+            except InvalidImageError as exc:
+                raise ApiError(422, VALIDATION_ERROR, str(exc),
+                               {"field": "image_base64"}) from exc
+        # Never persist the raw image: stored request keeps metadata only.
+        payload = body.model_dump(exclude={"idempotency_key", "image_base64"})
+        if image_meta:
+            payload["image"] = image_meta
         key = idempotency_key or body.idempotency_key
         fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -209,7 +241,8 @@ def create_app(settings: Settings | None = None,
                                "idempotency_key already used with a different payload")
             return {"job_id": job["job_id"], "status": job["status"],
                     "idempotent_replay": True}
-        future = executor.submit(run_job, job["job_id"], payload)
+        future = executor.submit(run_job, job["job_id"],
+                                 {**payload, "_image_bytes": image_bytes})
         # Surface unexpected worker crashes into the job record (no silent failure)
         def _done(fut, jid=job["job_id"]):
             exc = fut.exception()
