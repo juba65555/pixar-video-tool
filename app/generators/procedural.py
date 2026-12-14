@@ -10,6 +10,7 @@ and does not claim literal Pixar quality.
 """
 from __future__ import annotations
 
+import io
 import math
 import random
 import shutil
@@ -218,6 +219,45 @@ def render_frame(req: GenerationRequest, scene: str, t: float, rng: random.Rando
     return img
 
 
+def render_image_frame(source: Image.Image, req: GenerationRequest, t: float) -> Image.Image:
+    """Animate a user image: Ken Burns zoom/pan + gentle bounce + sparkles.
+
+    t in [0,1]. The source is cover-cropped to the output aspect, zoomed
+    smoothly from 1.00x to 1.18x while panning, with a soft vertical bounce
+    and twinkling sparkle overlay. Honestly a procedural animation of the
+    supplied image, not AI motion synthesis.
+    """
+    w, h = req.width, req.height
+    ease = t * t * (3 - 2 * t)  # smoothstep
+    zoom = 1.0 + 0.18 * ease
+    # Cover-crop window in source coordinates, shrinking as zoom increases
+    scale = max(w / source.width, h / source.height)
+    crop_w = min(source.width, w / (scale * zoom))
+    crop_h = min(source.height, h / (scale * zoom))
+    # Pan diagonally across the available slack
+    slack_x = max(0.0, source.width - crop_w)
+    slack_y = max(0.0, source.height - crop_h)
+    bounce = math.sin(t * math.pi * 4) * min(10.0, slack_y * 0.25)
+    left = slack_x * (0.25 + 0.5 * ease)
+    top = min(max(slack_y * (0.35 + 0.3 * ease) + bounce, 0.0), slack_y)
+    frame = source.crop((int(left), int(top), int(left + crop_w), int(top + crop_h)))
+    frame = frame.resize((w, h), Image.LANCZOS)
+    d = ImageDraw.Draw(frame, "RGBA")
+    spark = random.Random(req.seed + 99)
+    for _ in range(18):
+        sx, sy = spark.uniform(0, w), spark.uniform(0, h)
+        a = int(70 + 130 * abs(math.sin(t * 9 + sx * 0.05)))
+        r = 3 + spark.uniform(0, 5)
+        d.line([(sx - r, sy), (sx + r, sy)], fill=(255, 255, 220, a), width=2)
+        d.line([(sx, sy - r), (sx, sy + r)], fill=(255, 255, 220, a), width=2)
+    vig = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(vig).ellipse([-w * 0.25, -h * 0.35, w * 1.25, h * 1.3], fill=255)
+    vig = vig.filter(ImageFilter.GaussianBlur(60))
+    black = Image.new("RGB", (w, h), (20, 16, 30))
+    return Image.composite(frame, Image.blend(frame, black, 0.30), vig)
+
+
+
 def _ffmpeg_exe() -> str | None:
     exe = shutil.which("ffmpeg")
     if exe:
@@ -243,6 +283,13 @@ class ProceduralGenerator:
         if exe is None:
             raise GeneratorFailed("ffmpeg is required for the procedural fallback but was not found")
         scene = pick_scene(req.prompt)
+        source = None
+        if req.image_bytes:
+            try:
+                source = Image.open(io.BytesIO(req.image_bytes)).convert("RGB")
+                source.load()
+            except Exception as exc:  # noqa: BLE001
+                raise GeneratorFailed(f"could not decode input image: {exc}") from exc
         frames = max(1, int(req.duration_seconds * req.fps))
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -256,7 +303,9 @@ class ProceduralGenerator:
         try:
             rng = random.Random(req.seed)
             for i in range(frames):
-                frame = render_frame(req, scene, i / max(1, frames - 1), rng)
+                tt = i / max(1, frames - 1)
+                frame = (render_image_frame(source, req, tt) if source is not None
+                         else render_frame(req, scene, tt, rng))
                 proc.stdin.write(frame.tobytes())
             proc.stdin.close()
             err = proc.stderr.read().decode("utf-8", "replace")
