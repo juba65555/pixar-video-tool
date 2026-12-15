@@ -8,10 +8,11 @@ from pathlib import Path
 class GenerationRequest:
     prompt: str
     duration_seconds: float = 4.0
-    width: int = 640
-    height: int = 360
+    width: int = 1280
+    height: int = 720
     seed: int = 42
     fps: int = 24
+    image_bytes: bytes | None = None  # validated PNG/JPEG for image-to-video
 
 
 @dataclass
