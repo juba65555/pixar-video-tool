@@ -5,8 +5,10 @@ Contract:     /v1 is stable and never broken. All errors are structured JSON.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -15,7 +17,8 @@ from pathlib import Path
 from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import __version__
@@ -33,7 +36,7 @@ from .store import JobStore
 
 log = get_logger()
 START_TIME = time.time()
-ALLOWED_SIZES = {(512, 512), (640, 360), (360, 640), (768, 432)}
+ALLOWED_SIZES = {(512, 512), (640, 360), (360, 640), (768, 432), (1280, 720)}
 
 
 class GenerateBody(BaseModel):
@@ -47,8 +50,8 @@ class GenerateBody(BaseModel):
         description="Optional PNG/JPEG image, base64 (or data: URI), max 5 MiB "
                     "decoded. When given, the image is animated into the video.")
     duration_seconds: float = Field(4.0, ge=3.0, le=5.0)
-    width: int = 640
-    height: int = 360
+    width: int = 1280
+    height: int = 720
     seed: int = Field(42, ge=0, le=2_147_483_647)
     style: str = Field("pixar-inspired", max_length=50)
     idempotency_key: str | None = Field(None, max_length=128)
@@ -208,9 +211,9 @@ def create_app(settings: Settings | None = None,
             "price": "free",
         }
 
-    @app.post("/v1/generate", status_code=202)
-    async def generate(body: GenerateBody, request: Request,
-                       idempotency_key: str | None = Header(None, alias="Idempotency-Key")):
+
+    def _validate_and_decode(body: GenerateBody, request: Request):
+        """Rate-limit + size + image validation shared by async and sync paths."""
         client = request.client.host if request.client else "unknown"
         allowed, retry_after = limiter.check(client)
         if not allowed:
@@ -227,6 +230,12 @@ def create_app(settings: Settings | None = None,
             except InvalidImageError as exc:
                 raise ApiError(422, VALIDATION_ERROR, str(exc),
                                {"field": "image_base64"}) from exc
+        return image_bytes, image_meta
+
+    @app.post("/v1/generate", status_code=202)
+    async def generate(body: GenerateBody, request: Request,
+                       idempotency_key: str | None = Header(None, alias="Idempotency-Key")):
+        image_bytes, image_meta = _validate_and_decode(body, request)
         # Never persist the raw image: stored request keeps metadata only.
         payload = body.model_dump(exclude={"idempotency_key", "image_base64"})
         if image_meta:
@@ -252,6 +261,53 @@ def create_app(settings: Settings | None = None,
         future.add_done_callback(_done)
         return {"job_id": job["job_id"], "status": "queued",
                 "poll_url": f"/v1/jobs/{job['job_id']}"}
+
+
+    @app.post("/v1/generate-sync")
+    async def generate_sync(body: GenerateBody, request: Request):
+        """Synchronous generation: returns the MP4 directly (video/mp4).
+
+        This is the agent-callable path on serverless hosts (e.g. Vercel
+        free tier) where async job storage/files do not persist between
+        invocations. Same body as POST /v1/generate. Errors are the same
+        structured JSON as everywhere else, never HTML.
+        """
+        image_bytes, _meta = _validate_and_decode(body, request)
+        req = GenerationRequest(
+            prompt=body.prompt or "", duration_seconds=body.duration_seconds,
+            width=body.width, height=body.height, seed=body.seed,
+            image_bytes=image_bytes,
+        )
+        settings.videos_dir.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(
+            dir=settings.videos_dir, suffix=".mp4", delete=False)
+        out_path = Path(tmp.name)
+        tmp.close()
+        started = time.monotonic()
+        try:
+            result, attempts = await asyncio.wait_for(
+                run_in_threadpool(chain.generate, req, out_path,
+                                  force_fail=force_fail),
+                timeout=settings.generation_timeout_seconds)
+            data = out_path.read_bytes()
+        except asyncio.TimeoutError as exc:
+            raise ApiError(504, GENERATION_TIMEOUT,
+                           "generation timed out",
+                           {"timeout_seconds": settings.generation_timeout_seconds}) from exc
+        except ApiError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - structured, never silent
+            raise ApiError(502, GENERATION_FAILED,
+                           f"generation failed: {str(exc)[:400]}") from exc
+        finally:
+            out_path.unlink(missing_ok=True)
+        return Response(content=data, media_type="video/mp4", headers={
+            "Content-Disposition": 'attachment; filename="pixar-video.mp4"',
+            "X-Model": result.model,
+            "X-Width": str(result.width), "X-Height": str(result.height),
+            "X-Generation-Ms": str(round((time.monotonic() - started) * 1000)),
+            "X-Attempts": json.dumps(attempts),
+        })
 
     @app.get("/v1/jobs/{job_id}")
     async def get_job(job_id: str):
