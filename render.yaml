@@ -1,0 +1,13 @@
+# Render Blueprint: free Docker web service for the Pixar-style image-to-video API.
+# Deploy from the GitHub repo (juba65555/pixar-video-tool) once the Render
+# account email is verified. No payment method / paid plan.
+services:
+  - type: web
+    name: pixar-video-tool
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PIXAR_DATA_DIR
+        value: /app/data
